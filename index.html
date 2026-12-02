@@ -262,6 +262,37 @@
             border-color: #e5e5e5;
         }
 
+        .angle-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 4px 14px;
+            margin-top: 8px;
+            font-size: 12px;
+            color: #111;
+        }
+
+        .angle-row .angle-title {
+            color: #666;
+        }
+
+        .angle-item {
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+
+        .angle-item.active {
+            font-weight: 700;
+        }
+
+        .angle-item.level-ok {
+            color: #16a34a;
+        }
+
+        .angle-item.level-near {
+            color: #ca8a04;
+        }
+
         .op-row {
             display: flex;
             flex-wrap: wrap;
@@ -478,6 +509,8 @@
                 <li>各点をドラッグして、補正したい四角形の角に大まかに合わせます。点は掴んだ位置からずれずに動きます。</li>
                 <li>点を選ぶとルーペ（拡大表示）が出ます。ドラッグ中は指で隠れないよう、点と反対側の隅に表示されます。倍率は 2x / 4x / 8x で切り替えられます。</li>
                 <li>元画像の下の「点1〜点4」で点を選び、十字ボタンで微調整します。移動量は 1px / 5px / 20px（元画像のピクセル単位）。ボタン長押しで連続移動します。キーボードの矢印キーでも動かせます（Shift+矢印で10px）。</li>
+                <li>点を選ぶと、その点に接する2辺の水平/垂直からの傾きを度数で表示します（時計回りに傾いている向きが＋。±0.1°以内は緑、±1.0°以内は黄）。元画像の上には隣の点を通る水平/垂直の破線も出るので、①を置いた後に②を置くときなどの目安にできます。傾きは操作パネルの「角度」にも4辺とも表示されます。</li>
+                <li>Shiftキーを押しながら点をドラッグすると、接する辺の傾きが2°以内のとき、その辺が水平/垂直にぴったり揃うようにスナップします。</li>
                 <li>点のない場所をタップ/クリック、または Esc キーで選択を解除するとルーペが消えます。</li>
                 <li>「補正実行」で結果を更新します（またはリアルタイムプレビューをオン）。プレビューは縮小して計算し、「補正実行」と「結果をダウンロード」はフル解像度で計算します。</li>
                 <li>Ctrl+Z または「元に戻す」で取り消せます（ドラッグは1回ごと、連続した微調整はひとまとまりで取り消し）。</li>
@@ -508,6 +541,13 @@
                             <button type="button" class="point-item" id="point2" data-index="1" disabled></button>
                             <button type="button" class="point-item" id="point3" data-index="2" disabled></button>
                             <button type="button" class="point-item" id="point4" data-index="3" disabled></button>
+                        </div>
+                        <div class="angle-row" id="angleRow">
+                            <span class="angle-title">角度</span>
+                            <span class="angle-item" data-edge="0">上辺 —</span>
+                            <span class="angle-item" data-edge="1">右辺 —</span>
+                            <span class="angle-item" data-edge="2">下辺 —</span>
+                            <span class="angle-item" data-edge="3">左辺 —</span>
                         </div>
                     </div>
 
@@ -566,6 +606,26 @@
 
     <script>
         const POINT_NAMES = ['左上', '右上', '右下', '左下'];
+
+        // 四角形の4辺(表示順: 上・右・下・左)。from→to の向きで角度を測る
+        const EDGE_DEFS = [
+            { name: '上辺', from: 0, to: 1, horizontal: true },
+            { name: '右辺', from: 1, to: 2, horizontal: false },
+            { name: '下辺', from: 3, to: 2, horizontal: true },
+            { name: '左辺', from: 0, to: 3, horizontal: false },
+        ];
+
+        // 点ごとの「水平/垂直方向の隣の点」と、その点に接する水平辺・垂直辺(EDGE_DEFS の添字)
+        const POINT_GUIDES = [
+            { h: 1, v: 3, hEdge: 0, vEdge: 3 },
+            { h: 0, v: 2, hEdge: 0, vEdge: 1 },
+            { h: 3, v: 1, hEdge: 2, vEdge: 1 },
+            { h: 2, v: 0, hEdge: 2, vEdge: 3 },
+        ];
+
+        const ANGLE_OK_DEG = 0.1;     // この角度以内は緑
+        const ANGLE_NEAR_DEG = 1.0;   // この角度以内は黄
+        const SNAP_DEG = 2;           // Shift+ドラッグでスナップする角度
 
         class PerspectiveCorrection {
             constructor() {
@@ -909,7 +969,9 @@
                 ctx.clearRect(0, 0, this.displayWidth, this.displayHeight);
                 ctx.imageSmoothingEnabled = true;
                 ctx.drawImage(this.displayCache || this.image, 0, 0, this.displayWidth, this.displayHeight);
+                this.drawAngleGuides();
                 this.drawPoints();
+                this.drawAngleLabels();
                 this.drawLoupe();
             }
 
@@ -986,7 +1048,8 @@
                     if (e.pointerId !== this.dragPointerId) return;
                     const pos = this.getCanvasCoords(e);
                     const ip = this.toImage(pos.x + this.dragOffset.x, pos.y + this.dragOffset.y);
-                    const next = this.clampImagePoint(ip.x, ip.y);
+                    let next = this.clampImagePoint(ip.x, ip.y);
+                    if (e.shiftKey) next = this.snapToNeighbors(this.draggingIndex, next);
                     const cur = this.points[this.draggingIndex];
                     if (next.x === cur.x && next.y === cur.y) return;
                     // ドラッグ1回=1履歴(実際に動いた時点で記録)
@@ -1187,6 +1250,154 @@
                 });
             }
 
+            // ---- 辺の角度 ----
+            // 符号は「画面上で時計回りに傾いている向き」を+に統一する(上辺と同じ回転方向なら同じ符号)
+            //   上辺・下辺(左→右): 右側が下がる = +  → atan2(dy, dx)
+            //   左辺・右辺(上→下): 下端が左へずれる = + → atan2(-dx, dy)
+            // 四角形全体を時計回りに回すと4辺すべてが+になる。計算は元画像px座標で行う
+            calcEdgeAngle(pts, edgeIndex) {
+                const def = EDGE_DEFS[edgeIndex];
+                const dx = pts[def.to].x - pts[def.from].x;
+                const dy = pts[def.to].y - pts[def.from].y;
+                const rad = def.horizontal ? Math.atan2(dy, dx) : Math.atan2(-dx, dy);
+                return rad * 180 / Math.PI;
+            }
+
+            // 4辺の角度(上・右・下・左)。画像未読込または4点未配置なら null
+            getEdgeAngles() {
+                if (!this.image || this.points.length !== this.maxPoints) return null;
+                return EDGE_DEFS.map((_, i) => this.calcEdgeAngle(this.points, i));
+            }
+
+            // 表示と色が食い違わないよう、小数1桁に丸めた値で判定する
+            angleLevel(deg) {
+                const a = Math.round(Math.abs(deg) * 10) / 10;
+                if (a <= ANGLE_OK_DEG) return 'ok';
+                if (a <= ANGLE_NEAR_DEG) return 'near';
+                return 'off';
+            }
+
+            // 符号付き・小数1桁(マイナスは U+2212)。-0.0 も +0.0 と表示
+            formatAngle(deg) {
+                const v = Math.round(deg * 10) / 10;
+                return `${v >= 0 ? '+' : '\u2212'}${Math.abs(v).toFixed(1)}\u00b0`;
+            }
+
+            // Shift+ドラッグ用: 接する辺が SNAP_DEG 以内なら、隣の点に y(水平辺)/x(垂直辺)を揃える
+            snapToNeighbors(index, next) {
+                const g = POINT_GUIDES[index];
+                const pts = this.points.map((p, i) => (i === index ? next : p));
+                const snapped = { x: next.x, y: next.y };
+                if (Math.abs(this.calcEdgeAngle(pts, g.hEdge)) <= SNAP_DEG) snapped.y = this.points[g.h].y;
+                if (Math.abs(this.calcEdgeAngle(pts, g.vEdge)) <= SNAP_DEG) snapped.x = this.points[g.v].x;
+                return snapped;
+            }
+
+            // ラベル文字の色分け(キャンバス用): 緑 / 黄 / 白
+            angleColor(deg) {
+                const level = this.angleLevel(deg);
+                return level === 'ok' ? '#22c55e' : level === 'near' ? '#eab308' : '#ffffff';
+            }
+
+            // アクティブな点の水平/垂直ガイド線(破線)。hy=水平線のy、vx=垂直線のx、bounds=描画範囲
+            strokeGuides(ctx, angles, g, hy, vx, bounds) {
+                const draw = (x0, y0, x1, y1, deg) => {
+                    ctx.beginPath();
+                    ctx.moveTo(x0, y0);
+                    ctx.lineTo(x1, y1);
+                    ctx.strokeStyle = this.angleLevel(deg) === 'ok' ? '#22c55e' : 'rgba(255, 255, 255, 0.6)';
+                    ctx.stroke();
+                };
+                ctx.save();
+                ctx.lineWidth = 1;
+                ctx.setLineDash([6, 4]);
+                draw(bounds.x0, hy, bounds.x1, hy, angles[g.hEdge]);
+                draw(vx, bounds.y0, vx, bounds.y1, angles[g.vEdge]);
+                ctx.restore();
+            }
+
+            drawAngleGuides() {
+                const angles = this.getEdgeAngles();
+                if (!angles || this.selectedIndex < 0) return;
+                const g = POINT_GUIDES[this.selectedIndex];
+                const hy = this.toDisplay(this.points[g.h]).y;
+                const vx = this.toDisplay(this.points[g.v]).x;
+                this.strokeGuides(this.originalCtx, angles, g, hy, vx,
+                    { x0: 0, y0: 0, x1: this.displayWidth, y1: this.displayHeight });
+            }
+
+            roundRectPath(ctx, x, y, w, h, r) {
+                ctx.beginPath();
+                ctx.moveTo(x + r, y);
+                ctx.arcTo(x + w, y, x + w, y + h, r);
+                ctx.arcTo(x + w, y + h, x, y + h, r);
+                ctx.arcTo(x, y + h, x, y, r);
+                ctx.arcTo(x, y, x + w, y, r);
+                ctx.closePath();
+            }
+
+            // アクティブな点に接する2辺の中点付近に、四角形の外側へずらして角度ラベルを描く
+            drawAngleLabels() {
+                const angles = this.getEdgeAngles();
+                if (!angles || this.selectedIndex < 0) return;
+
+                const ctx = this.originalCtx;
+                const pts = this.points.map(p => this.toDisplay(p));
+                const centroid = {
+                    x: pts.reduce((s, p) => s + p.x, 0) / pts.length,
+                    y: pts.reduce((s, p) => s + p.y, 0) / pts.length,
+                };
+                const g = POINT_GUIDES[this.selectedIndex];
+                const h = 18;
+
+                ctx.save();
+                ctx.font = 'bold 11px -apple-system, "Segoe UI", sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                [g.hEdge, g.vEdge].forEach((edge) => {
+                    const def = EDGE_DEFS[edge];
+                    const a = pts[def.from];
+                    const b = pts[def.to];
+                    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+
+                    // 辺の法線のうち四角形の外側(重心と反対側)を向く方
+                    let nx = -(b.y - a.y);
+                    let ny = b.x - a.x;
+                    const len = Math.hypot(nx, ny) || 1;
+                    nx /= len;
+                    ny /= len;
+                    if (nx * (mid.x - centroid.x) + ny * (mid.y - centroid.y) < 0) { nx = -nx; ny = -ny; }
+
+                    const text = `${def.name} ${this.formatAngle(angles[edge])}`;
+                    const w = Math.ceil(ctx.measureText(text).width) + 14;
+                    // ラベルの矩形が線に重ならないよう、法線方向の矩形の張り出し分だけ離す
+                    const off = 8 + Math.abs(nx) * w / 2 + Math.abs(ny) * h / 2;
+                    const cx = Math.max(w / 2 + 2, Math.min(this.displayWidth - w / 2 - 2, mid.x + nx * off));
+                    const cy = Math.max(h / 2 + 2, Math.min(this.displayHeight - h / 2 - 2, mid.y + ny * off));
+
+                    this.roundRectPath(ctx, cx - w / 2, cy - h / 2, w, h, 5);
+                    ctx.fillStyle = 'rgba(17, 17, 17, 0.75)';
+                    ctx.fill();
+                    ctx.fillStyle = this.angleColor(angles[edge]);
+                    ctx.fillText(text, cx, cy + 0.5);
+                });
+                ctx.restore();
+            }
+
+            // 操作パネルの角度表示(4辺常時。アクティブな点に接する2辺は太字)
+            updateAngleDisplay() {
+                const angles = this.getEdgeAngles();
+                const g = this.selectedIndex >= 0 ? POINT_GUIDES[this.selectedIndex] : null;
+                document.querySelectorAll('#angleRow .angle-item').forEach((el) => {
+                    const i = Number(el.dataset.edge);
+                    const level = angles ? this.angleLevel(angles[i]) : '';
+                    el.textContent = `${EDGE_DEFS[i].name} ${angles ? this.formatAngle(angles[i]) : '\u2014'}`;
+                    el.classList.toggle('active', !!g && (g.hEdge === i || g.vEdge === i));
+                    el.classList.toggle('level-ok', level === 'ok');
+                    el.classList.toggle('level-near', level === 'near');
+                });
+            }
+
             // ---- ルーペ ----
             getLoupeSize() {
                 const base = Math.min(this.displayWidth, this.displayHeight) * 0.45;
@@ -1304,6 +1515,15 @@
                     ctx.stroke();
                 }
 
+                // 水平/垂直ガイド線(ルーペ内)
+                const angles = this.getEdgeAngles();
+                if (angles) {
+                    const g = POINT_GUIDES[this.selectedIndex];
+                    this.strokeGuides(ctx, angles, g,
+                        mapY(this.points[g.h].y + 0.5), mapX(this.points[g.v].x + 0.5),
+                        { x0: rect.x, y0: rect.y, x1: rect.x + size, y1: rect.y + size });
+                }
+
                 // 十字線(中心は隙間をあけて対象画素を見せる)
                 const gap = 7;
                 const cross = () => {
@@ -1362,6 +1582,7 @@
             }
 
             updatePointDisplay() {
+                this.updateAngleDisplay();
                 for (let i = 0; i < this.maxPoints; i++) {
                     const el = document.getElementById(`point${i + 1}`);
                     const coord = i < this.points.length
